@@ -702,8 +702,6 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                     if (!campusDesc.isBlank()) campus = campusDesc;
                 }
             }
-        } catch (AuthenticationException e) {
-            throw e;
         } catch (Exception e) {
             log.warn("[UTP Portal Enrich] No se pudo obtener getProfile: {}", e.getMessage());
         }
@@ -738,8 +736,6 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                     }
                 }
             }
-        } catch (AuthenticationException e) {
-            throw e;
         } catch (Exception e) {
             log.warn("[UTP Portal Enrich] No se pudo obtener GetCourseSummary: {}", e.getMessage());
         }

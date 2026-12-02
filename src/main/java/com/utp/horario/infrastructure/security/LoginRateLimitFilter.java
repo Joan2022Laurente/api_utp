@@ -78,6 +78,10 @@ public class LoginRateLimitFilter extends OncePerRequestFilter {
      * la peticion. Si la cabecera no existe, se recurre a la direccion remota.</p>
      */
     static String resolveClientKey(HttpServletRequest request) {
+        String clientIp = request.getHeader("X-Client-IP");
+        if (clientIp != null && !clientIp.isBlank()) {
+            return clientIp.trim().toLowerCase();
+        }
         String forwarded = request.getHeader("X-Forwarded-For");
         if (forwarded != null && !forwarded.isBlank()) {
             String[] hops = forwarded.split(",");
