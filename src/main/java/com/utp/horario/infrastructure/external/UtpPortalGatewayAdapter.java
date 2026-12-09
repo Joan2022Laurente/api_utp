@@ -38,8 +38,11 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
@@ -49,8 +52,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -217,8 +225,12 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                     String acadCareer = node.path("acadCareer").asText("");
                     String type = node.path("type").asText("");
 
-                    // UTP oficial: 'type': "CURRENT_PERIOD" vs "OLD_PERIOD", o fallback booleano 'isCurrent'
+                    // UTP oficial: 'type': "CURRENT_PERIOD" vs "OLD_PERIOD" vs "LATEST_PERIOD"
+                    // (el ciclo lectivo vigente en su última semana llega como LATEST_PERIOD;
+                    // si no se reconoce, solo queda CURRENT_PERIOD el contenedor PRED 1900-2100
+                    // y el loop semanal de scheduleByDate se vuelve de ~10.000 semanas: cuelgue de la sync)
                     boolean isCurr = "CURRENT_PERIOD".equalsIgnoreCase(type)
+                            || "LATEST_PERIOD".equalsIgnoreCase(type)
                             || node.path("isCurrent").asBoolean(false)
                             || "true".equalsIgnoreCase(node.path("isCurrent").asText());
 
@@ -763,9 +775,12 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
         if (!token.contains(".")) {
             throw new AuthenticationException("El token de sesión UTP no tiene formato JWT.");
         }
-        // Directiva Checkpoint §18.3: scheduleByDate es la ÚNICA fuente del horario.
-        // No existe caída a /course/student/calendar: entregar deadlines como clases
-        // sería un fallback engañoso (sin aula, edificio, docente ni franja horaria).
+        // Directiva Checkpoint §18.3: el Portal GraphQL es la ÚNICA fuente del horario,
+        // en sus dos operaciones oficiales que la UI de portal.utp.edu.pe/calendario combina:
+        // getSchedules/scheduleByDate (clases regulares) y Exams/scheduleV2 (exámenes finales,
+        // única "sesión" de la última semana lectiva). No existe caída a
+        // /course/student/calendar: entregar deadlines como clases sería un fallback engañoso
+        // (sin aula, edificio, docente ni franja horaria).
         return fetchScheduleFromPortalGraphQL(token, period);
     }
 
@@ -868,80 +883,85 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
         LocalDate periodStartDate = periodInfo.startDate();
         LocalDate periodEndDate = periodInfo.endDate();
         int totalWeeks = periodInfo.totalWeeks();
-        long semesterStartMillis = periodStartDate.atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli();
-        long nowMillis = System.currentTimeMillis();
-        int currentWeekCalc = (int) Math.max(1, Math.min(totalWeeks,
-                ((nowMillis - semesterStartMillis) / (7L * 24 * 60 * 60 * 1000L)) + 1));
+        // Guarda anti-cuelgue: un ciclo lectivo real no supera ~30 semanas. Si la resolución
+        // de periodo cayó en un contenedor transversal (ej. PRED 1900-2100), se falla honesto
+        // en vez de lanzar miles de consultas semanales.
+        if (totalWeeks <= 0 || totalWeeks > 60) {
+            throw new UpstreamServiceException(
+                    "El periodo académico resuelto '" + periodInfo.name() + "' (" + periodStartDate
+                            + " a " + periodEndDate + ") no es un ciclo lectivo válido para construir el horario.");
+        }
+        ZoneId lima = ZoneId.of("America/Lima");
+        long elapsedWeeks = java.time.temporal.ChronoUnit.WEEKS.between(periodStartDate, LocalDate.now(lima));
+        int currentWeekCalc = (int) Math.max(1, Math.min(totalWeeks, elapsedWeeks + 1));
 
-        for (int w = 0; w < totalWeeks; w++) {
-            long weekTimestamp = semesterStartMillis + (w * 7L * 24 * 60 * 60 * 1000L);
-            Map<String, Object> vars = new LinkedHashMap<>();
-            vars.put("date", weekTimestamp);
-            vars.put("periods", List.of(currentPeriod));
-            Map<String, Object> bodyObj = new LinkedHashMap<>();
-            bodyObj.put("operationName", "getSchedules");
-            bodyObj.put("variables", vars);
-            bodyObj.put("query", SCHEDULE_GRAPHQL_QUERY);
+        Map<String, DashboardCourseRef> dashboardByClassNumber = dashboard.stream()
+                .filter(r -> r.classNumber() != null && !r.classNumber().isBlank())
+                .collect(Collectors.toMap(DashboardCourseRef::classNumber, r -> r, (a, b) -> a, LinkedHashMap::new));
 
-            try {
-                HttpRequest req = HttpRequest.newBuilder()
-                        .uri(URI.create(getPortalEndpoint()))
-                        .timeout(Duration.ofSeconds(10))
-                        .header("accept", "*/*")
-                        .header("applicationid", "APP00002")
-                        .header("authorization", "Bearer " + token)
-                        .header("content-type", "application/json")
-                        .header("isreservation", "false")
-                        .header("user-id", studentCode)
-                        .header("user-role", "student")
-                        .header("Referer", "https://portal.utp.edu.pe/")
-                        .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(bodyObj)))
-                        .build();
-
-                HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() == 401 || resp.statusCode() == 403) {
-                    throw new AuthenticationException(
-                            "Sesión institucional UTP expirada o no autorizada en Portal GraphQL (HTTP "
-                                    + resp.statusCode() + ").");
-                }
-                if (resp.statusCode() != 200) {
-                    lastFailure = new UpstreamServiceException(
-                            "El Portal UTP no está disponible (HTTP " + resp.statusCode()
-                                    + ") al consultar la semana " + (w + 1) + ".");
-                    continue;
-                }
-
-                JsonNode root = objectMapper.readTree(resp.body());
-                JsonNode dates = root.path("data").path("scheduleByDate").path("dates");
-                if (root.has("errors") && (dates.isMissingNode() || dates.isEmpty())) {
-                    lastFailure = new UpstreamServiceException(
-                            "El Portal UTP devolvió errores al consultar la semana " + (w + 1) + ".");
-                    continue;
-                }
-                if (!dates.isArray()) {
-                    continue;
-                }
-                for (JsonNode dateNode : dates) {
-                    JsonNode items = dateNode.path("items");
-                    if (!items.isArray()) {
-                        continue;
-                    }
-                    for (JsonNode item : items) {
-                        handleParsedItem(parser.parse(item), sectionCatalog, allClasses, coursesMap,
-                                rejectedCountRef, unresolvedBuildingRef);
-                    }
-                }
-            } catch (AuthenticationException e) {
-                throw e;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new UpstreamServiceException("Consulta de horario interrumpida.", e);
-            } catch (Exception e) {
-                lastFailure = new UpstreamServiceException(
-                        "Error de conexión al consultar la semana " + (w + 1) + " en el Portal UTP: "
-                                + e.getMessage(), e);
-                log.warn("[UTP Portal GraphQL] Falló consulta de semana {}: {}", w + 1, e.getMessage());
+        // Las N semanas se consultan en paralelo (pool acotado): en secuencial el viaje
+        // completo superaba el timeout del llamador y ninguna sync posterior persistía.
+        // La FUSIÓN es secuencial y en orden de semana, igual que antes.
+        ExecutorService weekPool = Executors.newFixedThreadPool(Math.max(1, Math.min(6, totalWeeks)));
+        try {
+            List<Future<WeekOutcome>> futures = new ArrayList<>();
+            for (int w = 0; w < totalWeeks; w++) {
+                final int week = w;
+                futures.add(weekPool.submit(() -> fetchScheduleWeek(
+                        token, studentCode, currentPeriod, periodStartDate, week, parser)));
             }
+            for (Future<WeekOutcome> future : futures) {
+                WeekOutcome outcome;
+                try {
+                    outcome = future.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new UpstreamServiceException("Consulta de horario interrumpida.", e);
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof AuthenticationException auth) {
+                        throw auth;
+                    }
+                    lastFailure = new UpstreamServiceException(
+                            "Error de conexión al consultar el Portal UTP: "
+                                    + (cause == null ? e.getMessage() : cause.getMessage()), cause);
+                    continue;
+                }
+                if (outcome.failure() != null) {
+                    lastFailure = outcome.failure();
+                }
+                for (ScheduleItemParsingResult result : outcome.results()) {
+                    handleParsedItem(result, sectionCatalog, allClasses, coursesMap,
+                            rejectedCountRef, unresolvedBuildingRef);
+                }
+            }
+        } finally {
+            weekPool.shutdownNow();
+        }
+
+        // Exámenes finales: la UI oficial de portal.utp.edu.pe/calendario los superpone desde
+        // Exams/scheduleV2. En la última semana lectiva scheduleByDate viene vacío y estas
+        // son las ÚNICAS sesiones de la semana; sin este feed la Semana 18 salía sin clases.
+        boolean examsFailed = false;
+        try {
+            List<ClassSession> exams = fetchFinalExams(
+                    token, studentCode, currentPeriod, dashboardByClassNumber, nameCatalog, rejectedCountRef);
+            for (ClassSession exam : exams) {
+                boolean duplicated = allClasses.stream().anyMatch(c ->
+                        Objects.equals(c.getCourseName(), exam.getCourseName())
+                                && Objects.equals(c.getStartAt(), exam.getStartAt())
+                                && Objects.equals(c.getFinishAt(), exam.getFinishAt()));
+                if (!duplicated) {
+                    handleParsedItem(new ScheduleItemParsingResult.Session(exam), sectionCatalog,
+                            allClasses, coursesMap, rejectedCountRef, unresolvedBuildingRef);
+                }
+            }
+        } catch (AuthenticationException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            examsFailed = true;
+            log.warn("[UtpPortalGatewayAdapter] No se pudieron consultar los exámenes finales del Portal: {}",
+                    e.getMessage());
         }
 
         if (allClasses.isEmpty() && coursesMap.isEmpty() && lastFailure != null) {
@@ -954,11 +974,11 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
         // Cualquier fallo de red/GraphQL en alguna semana, además de los rechazos y
         // edificios sin resolver, obliga a declarar el horario como PARTIAL.
         boolean isPartial = dashboardUpstreamFailed || rejected > 0 || unresolvedBuildings > 0
-                || lastFailure != null;
+                || lastFailure != null || examsFailed;
         if (isPartial) {
             log.warn("[UtpPortalGatewayAdapter] Horario enriquecido parcialmente: dashboardFailed={}, "
-                    + "rejectedItems={}, unresolvedBuildings={}, weekFailure={}",
-                    dashboardUpstreamFailed, rejected, unresolvedBuildings, lastFailure != null);
+                    + "rejectedItems={}, unresolvedBuildings={}, weekFailure={}, examsFailure={}",
+                    dashboardUpstreamFailed, rejected, unresolvedBuildings, lastFailure != null, examsFailed);
         }
 
         String effectivePeriodName = periodInfo.name();
@@ -973,6 +993,230 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                 .classes(allClasses)
                 .enrichmentStatus(isPartial ? "PARTIAL" : "COMPLETE")
                 .build();
+    }
+
+    /** Resultado de la consulta de UNA semana lectiva a scheduleByDate (sin efectos laterales). */
+    private record WeekOutcome(List<ScheduleItemParsingResult> results, RuntimeException failure) {}
+
+    /**
+     * Consulta scheduleByDate para una sola semana, sin tocar estado compartido: devuelve los
+     * resultados parseados para que la fusión ocurra en el hilo principal, en orden de semana.
+     * La UI oficial envía el lunes 00:00 hora Lima; replicamos esa ventana exacta.
+     */
+    private WeekOutcome fetchScheduleWeek(String token, String studentCode, String currentPeriod,
+                                          LocalDate periodStartDate, int week, ScheduleItemParser parser) {
+        long weekTimestamp = periodStartDate.plusWeeks(week)
+                .atStartOfDay(ZoneId.of("America/Lima")).toInstant().toEpochMilli();
+        Map<String, Object> vars = new LinkedHashMap<>();
+        vars.put("date", weekTimestamp);
+        vars.put("periods", List.of(currentPeriod));
+        Map<String, Object> bodyObj = new LinkedHashMap<>();
+        bodyObj.put("operationName", "getSchedules");
+        bodyObj.put("variables", vars);
+        bodyObj.put("query", SCHEDULE_GRAPHQL_QUERY);
+
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(getPortalEndpoint()))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("accept", "*/*")
+                    .header("applicationid", "APP00002")
+                    .header("authorization", "Bearer " + token)
+                    .header("content-type", "application/json")
+                    .header("isreservation", "false")
+                    .header("user-id", studentCode)
+                    .header("user-role", "student")
+                    .header("Referer", "https://portal.utp.edu.pe/")
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(bodyObj)))
+                    .build();
+
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 401 || resp.statusCode() == 403) {
+                throw new AuthenticationException(
+                        "Sesión institucional UTP expirada o no autorizada en Portal GraphQL (HTTP "
+                                + resp.statusCode() + ").");
+            }
+            if (resp.statusCode() != 200) {
+                return new WeekOutcome(List.of(), new UpstreamServiceException(
+                        "El Portal UTP no está disponible (HTTP " + resp.statusCode()
+                                + ") al consultar la semana " + (week + 1) + "."));
+            }
+
+            JsonNode root = objectMapper.readTree(resp.body());
+            JsonNode dates = root.path("data").path("scheduleByDate").path("dates");
+            if (root.has("errors") && (dates.isMissingNode() || dates.isEmpty())) {
+                return new WeekOutcome(List.of(), new UpstreamServiceException(
+                        "El Portal UTP devolvió errores al consultar la semana " + (week + 1) + "."));
+            }
+            if (!dates.isArray()) {
+                return new WeekOutcome(List.of(), null);
+            }
+            List<ScheduleItemParsingResult> results = new ArrayList<>();
+            for (JsonNode dateNode : dates) {
+                JsonNode items = dateNode.path("items");
+                if (!items.isArray()) {
+                    continue;
+                }
+                for (JsonNode item : items) {
+                    results.add(parser.parse(item));
+                }
+            }
+            return new WeekOutcome(results, null);
+        } catch (AuthenticationException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new WeekOutcome(List.of(), new UpstreamServiceException("Consulta de horario interrumpida.", e));
+        } catch (Exception e) {
+            log.warn("[UTP Portal GraphQL] Falló consulta de semana {}: {}", week + 1, e.getMessage());
+            return new WeekOutcome(List.of(), new UpstreamServiceException(
+                    "Error de conexión al consultar la semana " + (week + 1) + " en el Portal UTP: "
+                            + e.getMessage(), e));
+        }
+    }
+
+    /** Proyección verificada contra la UI oficial de portal.utp.edu.pe/calendario (operación Exams). */
+    private static final String EXAMS_GRAPHQL_QUERY = """
+            query Exams($period: String!) {
+              exam {
+                scheduleV2(period: $period) {
+                  name
+                  desc
+                  date
+                  startTime
+                  endTime
+                  address
+                  room
+                  building
+                  classNbr
+                  link
+                  typeMod
+                  roomInformation { building type floor }
+                }
+              }
+            }
+            """;
+
+    /**
+     * Exámenes finales del periodo desde Exams.scheduleV2, fusionables como sesiones.
+     * OJO tipos de tiempo: scheduleV2 codifica la hora Pared Lima como milisegundos UTC
+     * "naive" (18:30Z se muestra 18:30 en la UI oficial), a diferencia de scheduleByDate
+     * que usa epoch real; por eso aquí se interpreta en ZoneOffset.UTC y NO en America/Lima.
+     * Sin id oficial en el payload: se deja null, nunca se fabrica uno.
+     */
+    private List<ClassSession> fetchFinalExams(String token, String studentCode, String currentPeriod,
+                                               Map<String, DashboardCourseRef> dashboardByClassNumber,
+                                               Map<String, Course> nameCatalog,
+                                               java.util.concurrent.atomic.AtomicInteger rejectedCount) {
+        Map<String, Object> bodyObj = new LinkedHashMap<>();
+        bodyObj.put("operationName", "Exams");
+        bodyObj.put("variables", Map.of("period", currentPeriod));
+        bodyObj.put("query", EXAMS_GRAPHQL_QUERY);
+
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(getPortalEndpoint()))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("accept", "*/*")
+                    .header("applicationid", "APP00002")
+                    .header("authorization", "Bearer " + token)
+                    .header("content-type", "application/json")
+                    .header("isreservation", "false")
+                    .header("user-id", studentCode)
+                    .header("user-role", "student")
+                    .header("Referer", "https://portal.utp.edu.pe/")
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(bodyObj)))
+                    .build();
+
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 401 || resp.statusCode() == 403) {
+                throw new AuthenticationException(
+                        "Sesión institucional UTP expirada o no autorizada en Portal GraphQL (HTTP "
+                                + resp.statusCode() + ") al consultar exámenes finales.");
+            }
+            if (resp.statusCode() != 200) {
+                throw new UpstreamServiceException(
+                        "El Portal UTP no está disponible (HTTP " + resp.statusCode()
+                                + ") al consultar exámenes finales.");
+            }
+
+            JsonNode root = objectMapper.readTree(resp.body());
+            if (root.has("errors")) {
+                throw new UpstreamServiceException("El Portal UTP devolvió errores al consultar exámenes finales.");
+            }
+            JsonNode exams = root.path("data").path("exam").path("scheduleV2");
+            if (!exams.isArray()) {
+                return List.of();
+            }
+
+            List<ClassSession> sessions = new ArrayList<>();
+            for (JsonNode item : exams) {
+                String name = examText(item, "name");
+                String classNbr = examText(item, "classNbr");
+                String typeMod = examText(item, "typeMod");
+                Long startEpoch = examEpoch(item, "startTime");
+                Long endEpoch = examEpoch(item, "endTime");
+                if (name == null || startEpoch == null || endEpoch == null
+                        || startEpoch <= 0L || endEpoch <= 0L || startEpoch >= endEpoch) {
+                    rejectedCount.incrementAndGet();
+                    log.warn("[UtpPortalGatewayAdapter] Examen final descartado por datos anómalos: name={}, start={}, end={}",
+                            name, startEpoch, endEpoch);
+                    continue;
+                }
+
+                DashboardCourseRef ref = classNbr != null ? dashboardByClassNumber.get(classNbr) : null;
+                Course byName = ref == null ? nameCatalog.get(CourseNameNormalizer.normalize(name)) : null;
+
+                String buildingId = examText(item, "building");
+                JsonNode roomInfo = item.path("roomInformation");
+
+                sessions.add(ClassSession.builder()
+                        .id(null)
+                        .courseCode(ref != null ? ref.courseCode() : (byName != null ? byName.getCode() : null))
+                        .courseName(name)
+                        .section(ref != null ? ref.classNumber() : (classNbr != null ? classNbr : (byName != null ? byName.getSection() : null)))
+                        .sectionId(ref != null ? ref.sectionId() : (byName != null ? byName.getSectionId() : null))
+                        .modalityType(ref != null && ref.modality() != null ? ref.modality()
+                                : (byName != null && byName.getModalityType() != null ? byName.getModalityType()
+                                : ModalityType.from(typeMod)))
+                        .classroom(examText(item, "room"))
+                        .building(buildingId != null ? buildingCache.get(buildingId) : null)
+                        .buildingId(buildingId)
+                        .teacher(null)
+                        .modality(typeMod)
+                        .startAt(LocalDateTime.ofInstant(Instant.ofEpochMilli(startEpoch), ZoneOffset.UTC))
+                        .finishAt(LocalDateTime.ofInstant(Instant.ofEpochMilli(endEpoch), ZoneOffset.UTC))
+                        .zoomLink(examText(item, "link"))
+                        .floor(roomInfo.isObject() ? examText(roomInfo, "floor") : null)
+                        .environmentType(roomInfo.isObject() ? examText(roomInfo, "type") : null)
+                        .build());
+            }
+            return sessions;
+        } catch (AuthenticationException | UpstreamServiceException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new UpstreamServiceException("Consulta de exámenes finales interrumpida.", e);
+        } catch (Exception e) {
+            throw new UpstreamServiceException(
+                    "Error de conexión al consultar exámenes finales en el Portal UTP: " + e.getMessage(), e);
+        }
+    }
+
+    private static String examText(JsonNode node, String key) {
+        if (node == null || !node.hasNonNull(key)) {
+            return null;
+        }
+        String value = node.get(key).asText();
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    private static Long examEpoch(JsonNode node, String key) {
+        if (node == null || !node.hasNonNull(key)) {
+            return null;
+        }
+        JsonNode value = node.get(key);
+        return value.isNumber() ? value.asLong() : null;
     }
 
     private void handleParsedItem(ScheduleItemParsingResult result,
