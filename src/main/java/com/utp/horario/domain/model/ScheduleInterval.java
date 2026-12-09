@@ -15,6 +15,8 @@ import java.util.List;
 public class ScheduleInterval {
     private String id;
     private String periodName;
+    /** Código canónico del periodo en PAO (ej. "2263"). Identidad estable; el nombre es solo etiqueta. */
+    private String periodCode;
     private Integer weekNumber;
     private Integer totalWeeks;
     private LocalDate startDate;

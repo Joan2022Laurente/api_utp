@@ -139,6 +139,7 @@ public final class ScheduleItemParser {
                 .classLink(classLink)
                 .floor(floor)
                 .environmentType(text(cls, "descAmb"))
+                .sessionType("REGULAR")
                 .build();
 
         return new ScheduleItemParsingResult.Session(session);

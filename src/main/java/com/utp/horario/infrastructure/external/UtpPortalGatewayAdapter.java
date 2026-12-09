@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.utp.horario.domain.exception.AuthenticationException;
 import com.utp.horario.domain.exception.ResourceNotFoundException;
+import com.utp.horario.domain.exception.UpstreamForbiddenException;
 import com.utp.horario.domain.exception.UpstreamServiceException;
 import com.utp.horario.domain.model.AcademicActivity;
 import com.utp.horario.domain.model.ClassSession;
@@ -281,9 +282,19 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                             return validatePeriod(p);
                         }
                     }
-                    // 2. Coincidencia flexible por contención o prefijo (ej. "2026 - Ciclo 2 Agosto" coincide con "2026 - Ciclo 2 Agosto PREG (001)")
-                    for (AcademicPeriodInfo p : parsedPeriods) {
-                        if (p.name() != null) {
+                    // 2. Coincidencia flexible por contención o prefijo (ej. "2026 - Ciclo 2 Agosto" coincide con "2026 - Ciclo 2 Agosto PREG (001)").
+                    // PAO lista varios objetos del mismo ciclo (distinta carrera/programa): primero se
+                    // prefiere el lectivo regular (no PRED/9999, fechas reales); nunca el homónimo
+                    // predeterminado por orden de lista, que creaba filas de horario duplicadas/vacías.
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (AcademicPeriodInfo p : parsedPeriods) {
+                            if (p.name() == null) continue;
+                            boolean isRegular = !"9999".equals(p.code())
+                                    && (p.code() == null || !p.code().startsWith("9999"))
+                                    && !"PRED".equalsIgnoreCase(p.acadCareer())
+                                    && !p.name().toLowerCase().contains("predeterminado")
+                                    && (p.startDate() == null || p.startDate().getYear() > 2000);
+                            if (pass == 0 && !isRegular) continue;
                             String pNameClean = p.name().trim().toLowerCase();
                             if (pNameClean.contains(targetClean) || targetClean.contains(pNameClean)) {
                                 return validatePeriod(p);
@@ -985,6 +996,7 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
         return ScheduleInterval.builder()
                 .id("interval-graphql-" + currentWeekCalc)
                 .periodName(effectivePeriodName)
+                .periodCode(periodInfo.code())
                 .weekNumber(currentWeekCalc)
                 .totalWeeks(totalWeeks)
                 .startDate(periodStartDate)
@@ -1189,6 +1201,7 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                         .zoomLink(examText(item, "link"))
                         .floor(roomInfo.isObject() ? examText(roomInfo, "floor") : null)
                         .environmentType(roomInfo.isObject() ? examText(roomInfo, "type") : null)
+                        .sessionType("EXAM")
                         .build());
             }
             return sessions;
@@ -1380,7 +1393,11 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                             .header("user-role-to-access", "")
                             .header("transaction-id", java.util.UUID.randomUUID().toString())
                             .header("origin", "https://class.utp.edu.pe")
-                            .header("referer", "https://class.utp.edu.pe/");
+                            .header("referer", "https://class.utp.edu.pe/")
+                            // PAO responde 403 sin User-Agent de navegador en este endpoint
+                            // (verificado en vivo 2026-12-09: mismo token/URL, solo cambia el
+                            // header). El resto de llamadas PAO de esta clase ya lo envían.
+                            .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
 
                     if (effectiveToken != null && !effectiveToken.isBlank()) {
                         reqBuilder.header("authorization", effectiveToken.startsWith("Bearer ") ? effectiveToken : "Bearer " + effectiveToken);
@@ -1411,10 +1428,16 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                             throw new ResourceNotFoundException(
                                     "PAO no publicó una URL de sílabo para el curso solicitado: " + courseCodeOrUrl);
                         }
-                    } else if (res.statusCode() == 401 || res.statusCode() == 403) {
-                        log.warn("[UtpPortalGatewayAdapter] Descarga de sílabo rechazada por PAO (HTTP {})", res.statusCode());
+                    } else if (res.statusCode() == 401) {
+                        log.warn("[UtpPortalGatewayAdapter] Descarga de sílabo rechazada por PAO (HTTP 401)");
                         throw new AuthenticationException(
-                                "Sesión institucional UTP expirada o no autorizada para resolver el sílabo (HTTP " + res.statusCode() + ").");
+                                "Sesión institucional UTP expirada o no autorizada para resolver el sílabo (HTTP 401).");
+                    } else if (res.statusCode() == 403) {
+                        // Sesión válida pero recurso no autorizado: 403 de negocio, jamás 401
+                        // (un 401 aquí provocaba cierre de sesión en el cliente al abrir un sílabo).
+                        log.warn("[UtpPortalGatewayAdapter] Sílabo no autorizado por PAO (HTTP 403) para {}", courseCodeOrUrl);
+                        throw new UpstreamForbiddenException(
+                                "PAO no autorizó la descarga del sílabo solicitado (HTTP 403).");
                     } else if (res.statusCode() == 404) {
                         throw new ResourceNotFoundException(
                                 "PAO no encontró el sílabo solicitado: " + courseCodeOrUrl);
@@ -1443,9 +1466,12 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                         log.info("[UtpPortalGatewayAdapter] Texto de sílabo extraído exitosamente ({} caracteres)", extracted != null ? extracted.length() : 0);
                         return extracted;
                     }
-                } else if (pdfRes.statusCode() == 401 || pdfRes.statusCode() == 403) {
-                    log.warn("[UtpPortalGatewayAdapter] Descarga rechazada de PDF de S3, status: {}", pdfRes.statusCode());
-                    throw new AuthenticationException("Sesión institucional UTP expirada o no autorizada para descargar sílabo (HTTP " + pdfRes.statusCode() + ").");
+                } else if (pdfRes.statusCode() == 403) {
+                    log.warn("[UtpPortalGatewayAdapter] Descarga de PDF de sílabo no autorizada (HTTP 403)");
+                    throw new UpstreamForbiddenException("Descarga del sílabo no autorizada (HTTP 403).");
+                } else if (pdfRes.statusCode() == 401) {
+                    log.warn("[UtpPortalGatewayAdapter] Descarga rechazada de PDF de S3, status: 401");
+                    throw new AuthenticationException("Sesión institucional UTP expirada o no autorizada para descargar sílabo (HTTP 401).");
                 } else if (pdfRes.statusCode() == 404) {
                     throw new ResourceNotFoundException("PDF de sílabo no encontrado en almacenamiento institucional para: " + courseCodeOrUrl);
                 } else {
@@ -2234,7 +2260,7 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
         try {
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(15))
+                    .timeout(Duration.ofSeconds(60))
                     .header("accept", "*/*")
                     .header("authorization", "Bearer " + effectiveToken)
                     .header("user-id", userId)
@@ -2332,7 +2358,7 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
         try {
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(15))
+                    .timeout(Duration.ofSeconds(60))
                     .header("accept", "*/*")
                     .header("authorization", "Bearer " + effectiveToken)
                     .header("user-id", userId)

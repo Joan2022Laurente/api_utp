@@ -3,6 +3,7 @@ package com.utp.horario.presentation.exception;
 import com.utp.horario.domain.exception.AuthenticationException;
 import com.utp.horario.domain.exception.GradeSimulationException;
 import com.utp.horario.domain.exception.ResourceNotFoundException;
+import com.utp.horario.domain.exception.UpstreamForbiddenException;
 import com.utp.horario.domain.exception.UpstreamServiceException;
 import com.utp.horario.presentation.dto.ApiResponse;
 import jakarta.validation.ConstraintViolationException;
@@ -124,6 +125,14 @@ public class GlobalExceptionHandler {
         String message = e.getMessage() != null ? e.getMessage() : "Acceso no autorizado";
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .body(ApiResponse.fail(message));
+    }
+
+    /** 403 de un upstream: sesión válida, recurso no autorizado (nunca tratar como sesión expirada). */
+    @ExceptionHandler(UpstreamForbiddenException.class)
+    public ResponseEntity<ApiResponse<Void>> handleUpstreamForbidden(UpstreamForbiddenException e) {
+        log.warn("[GlobalExceptionHandler] Acceso denegado por dependencia externa: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body(ApiResponse.fail(e.getMessage()));
     }
 
     // ------------------------------------------------------------------

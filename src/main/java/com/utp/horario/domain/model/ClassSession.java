@@ -34,6 +34,8 @@ public class ClassSession {
     private String floor;
     private String environmentType;
     private String classLink;
+    /** Origen institucional de la sesión: REGULAR (clase) o EXAM (evaluación final del periodo). */
+    private String sessionType;
 
     public boolean isAsyncVirtual() {
         return modalityType != null && modalityType.isAsyncVirtual();
