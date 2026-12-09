@@ -2141,7 +2141,9 @@ public class UtpPortalGatewayAdapter implements UtpPortalGatewayPort {
                     }
                 }
 
-                Integer attempts = data.hasNonNull("attempts") ? data.path("attempts").asInt() : 1;
+                // DATA-01: sin dato oficial de intentos se deja null; nunca se inventa un 1.
+                Integer attempts = data.hasNonNull("attempts") ? data.path("attempts").asInt()
+                        : (data.hasNonNull("maxAttempts") ? data.path("maxAttempts").asInt() : null);
 
                 Map<String, TaskAttachment> attachmentMap = new LinkedHashMap<>();
                 if (data.has("files") && data.path("files").isArray()) {
